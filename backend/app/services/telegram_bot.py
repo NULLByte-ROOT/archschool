@@ -775,6 +775,37 @@ async def get_bot_identity(token: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def extract_bot_id_from_token(token: str) -> Optional[int]:
+    """Extract numeric bot user ID from Telegram bot token."""
+    if not token or ":" not in token:
+        return None
+    prefix = token.split(":", 1)[0].strip()
+    return int(prefix) if prefix.isdigit() else None
+
+
+async def get_or_sync_bot_identity(db: Session, token: str) -> Dict[str, Any]:
+    """Return bot's id and username, fetching from Telegram getMe if not cached."""
+    bot_id_str = get_bot_setting(db, "telegram_bot_id")
+    bot_user = get_bot_setting(db, "telegram_bot_username")
+
+    bot_id = int(bot_id_str) if (bot_id_str and bot_id_str.isdigit()) else extract_bot_id_from_token(token)
+
+    if (not bot_user or not bot_id) and token:
+        info = await get_bot_identity(token)
+        if info:
+            if "username" in info and info["username"]:
+                bot_user = info["username"]
+                set_bot_setting(db, "telegram_bot_username", bot_user)
+            if "id" in info and info["id"]:
+                bot_id = info["id"]
+                set_bot_setting(db, "telegram_bot_id", str(bot_id))
+
+    return {
+        "id": bot_id,
+        "username": bot_user or "",
+    }
+
+
 async def check_and_broadcast_top1(db: Session) -> Optional[str]:
     """Check if the #1 rank in the leaderboard has changed, and broadcast to group if so."""
     token = get_bot_setting(db, "telegram_bot_token")

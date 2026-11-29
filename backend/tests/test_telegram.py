@@ -726,6 +726,109 @@ async def test_resolve_pending_503_chats(db_session):
         assert not telegram_bot.is_503_error_content(last_rec.content)
 
 
+@pytest.mark.asyncio
+async def test_group_mention_and_reply_strict_filtering(db_session):
+    from app.routers.telegram import _handle_telegram_update_logic
+
+    # Configure bot identity
+    telegram_bot.set_bot_setting(db_session, "telegram_bot_token", "123456789:ABC-DEF")
+    telegram_bot.set_bot_setting(db_session, "telegram_bot_username", "ArchSchoolBot")
+    telegram_bot.set_bot_setting(db_session, "telegram_bot_id", "123456789")
+    telegram_bot.set_bot_setting(db_session, "ai_api_key", "fake_key")
+
+    group_chat_id = -1001234567890
+
+    with patch.object(telegram_bot, "send_telegram_message", new_callable=AsyncMock) as mock_send, \
+         patch.object(ai_agent, "ask_universal_ai_agent", new_callable=AsyncMock) as mock_ask, \
+         patch.object(telegram_bot, "send_chat_action", new_callable=AsyncMock):
+
+        mock_ask.return_value = ("پاسخ هوش مصنوعی", {})
+        mock_send.return_value = True
+
+        # Case 1: Tagging another student in group -> MUST BE IGNORED
+        update_tag_other = {
+            "update_id": 1001,
+            "message": {
+                "message_id": 1,
+                "chat": {"id": group_chat_id, "type": "supergroup"},
+                "from": {"id": 555, "username": "student_1"},
+                "text": "@ali_reza سلام تکلیف چی بود؟",
+                "entities": [{"type": "mention", "offset": 0, "length": 9}],
+            },
+        }
+        await _handle_telegram_update_logic(update_tag_other, db_session)
+        assert mock_ask.await_count == 0
+        assert mock_send.await_count == 0
+
+        # Case 2: Replying to another bot in group -> MUST BE IGNORED
+        update_reply_other_bot = {
+            "update_id": 1002,
+            "message": {
+                "message_id": 2,
+                "chat": {"id": group_chat_id, "type": "supergroup"},
+                "from": {"id": 555, "username": "student_1"},
+                "text": "play song",
+                "reply_to_message": {
+                    "message_id": 99,
+                    "from": {"id": 8888888, "is_bot": True, "username": "MusicBot"},
+                },
+            },
+        }
+        await _handle_telegram_update_logic(update_reply_other_bot, db_session)
+        assert mock_ask.await_count == 0
+        assert mock_send.await_count == 0
+
+        # Case 3: Command directed to another bot in group -> MUST BE IGNORED
+        update_cmd_other_bot = {
+            "update_id": 1003,
+            "message": {
+                "message_id": 3,
+                "chat": {"id": group_chat_id, "type": "supergroup"},
+                "from": {"id": 555, "username": "student_1"},
+                "text": "/ban@RoseBot user123",
+            },
+        }
+        await _handle_telegram_update_logic(update_cmd_other_bot, db_session)
+        assert mock_ask.await_count == 0
+        assert mock_send.await_count == 0
+
+        # Case 4: Tagging THIS bot in group -> MUST RESPOND
+        update_tag_this_bot = {
+            "update_id": 1004,
+            "message": {
+                "message_id": 4,
+                "chat": {"id": group_chat_id, "type": "supergroup"},
+                "from": {"id": 555, "username": "student_1"},
+                "text": "@ArchSchoolBot فردا زنگ اول چی داریم؟",
+                "entities": [{"type": "mention", "offset": 0, "length": 14}],
+            },
+        }
+        await _handle_telegram_update_logic(update_tag_this_bot, db_session)
+        assert mock_ask.await_count == 1
+        assert mock_send.await_count == 1
+
+        # Case 5: Replying specifically to THIS bot in group -> MUST RESPOND
+        mock_ask.reset_mock()
+        mock_send.reset_mock()
+        update_reply_this_bot = {
+            "update_id": 1005,
+            "message": {
+                "message_id": 5,
+                "chat": {"id": group_chat_id, "type": "supergroup"},
+                "from": {"id": 555, "username": "student_1"},
+                "text": "توضیح بیشتری بده",
+                "reply_to_message": {
+                    "message_id": 4,
+                    "from": {"id": 123456789, "is_bot": True, "username": "ArchSchoolBot"},
+                },
+            },
+        }
+        await _handle_telegram_update_logic(update_reply_this_bot, db_session)
+        assert mock_ask.await_count == 1
+        assert mock_send.await_count == 1
+
+
+
 
 
 

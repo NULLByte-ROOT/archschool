@@ -322,25 +322,74 @@ async def _handle_telegram_update_logic(update: Dict[str, Any], db: Session) -> 
         if not telegram_bot.get_bot_setting(db, "telegram_group_id"):
             telegram_bot.set_bot_setting(db, "telegram_group_id", str(chat_id))
 
-        # Check if the bot was mentioned or replied to
-        is_reply_to_bot = (
-            message.get("reply_to_message", {}).get("from", {}).get("is_bot") is True
-        )
-        entities = message.get("entities", [])
-        bot_mentioned = any(e.get("type") == "mention" for e in entities)
+        # Fetch or resolve bot's own identity (id and username)
+        bot_identity = await telegram_bot.get_or_sync_bot_identity(db, token)
+        bot_id = bot_identity.get("id")
+        bot_user = (bot_identity.get("username") or "").strip().lstrip("@")
+        clean_bot_user = bot_user.lower()
 
-        # Get bot's own username to verify mention if available
-        bot_user = telegram_bot.get_bot_setting(db, "telegram_bot_username", "")
-        if bot_user and f"@{bot_user.lower()}" in text.lower():
+        # 1. Check if the message is a reply specifically to THIS bot (not other bots or humans)
+        is_reply_to_this_bot = False
+        reply_to_message = message.get("reply_to_message")
+        if reply_to_message and isinstance(reply_to_message, dict):
+            reply_from = reply_to_message.get("from", {})
+            reply_from_id = reply_from.get("id")
+            reply_from_username = (reply_from.get("username") or "").strip().lstrip("@").lower()
+
+            if bot_id and reply_from_id is not None and str(reply_from_id) == str(bot_id):
+                is_reply_to_this_bot = True
+            elif clean_bot_user and reply_from_username == clean_bot_user:
+                is_reply_to_this_bot = True
+
+        # 2. Check if THIS bot specifically is mentioned (not other users or other bots)
+        bot_mentioned = False
+        if clean_bot_user and f"@{clean_bot_user}" in text.lower():
             bot_mentioned = True
 
-        # If not directed to bot, ignore group chatter
-        if not bot_mentioned and not is_reply_to_bot and not text.startswith("/"):
+        for ent in message.get("entities", []):
+            ent_type = ent.get("type")
+            offset = ent.get("offset", 0)
+            length = ent.get("length", 0)
+
+            if ent_type == "mention" and length > 1:
+                mentioned_token = text[offset : offset + length].strip().lstrip("@").lower()
+                if clean_bot_user and mentioned_token == clean_bot_user:
+                    bot_mentioned = True
+            elif ent_type == "text_mention":
+                mentioned_user = ent.get("user", {})
+                if bot_id and str(mentioned_user.get("id")) == str(bot_id):
+                    bot_mentioned = True
+
+        # 3. Check slash commands in group:
+        # If someone runs a command with @ (e.g. /report@ArchSchoolBot vs /help@OtherBot)
+        is_command_for_this_bot = False
+        if text.startswith("/"):
+            cmd_token = text.split()[0]
+            if "@" in cmd_token:
+                target_bot = cmd_token.split("@", 1)[1].strip().lower()
+                if clean_bot_user and target_bot == clean_bot_user:
+                    is_command_for_this_bot = True
+                else:
+                    is_command_for_this_bot = False
+            else:
+                is_command_for_this_bot = True
+
+        # Strict group filter: ONLY respond if specifically tagged, replied to, or addressed via slash command
+        if not bot_mentioned and not is_reply_to_this_bot and not is_command_for_this_bot:
             return
 
-        # Clean mention tag from text prompt
-        if bot_user:
-            text = text.replace(f"@{bot_user}", "").strip()
+        # Clean our bot's mention tag and bot command suffix from the prompt
+        if clean_bot_user:
+            text = re.sub(rf"@{re.escape(clean_bot_user)}\b", "", text, flags=re.IGNORECASE).strip()
+            text = re.sub(rf"^(/[a-zA-Z0-9_]+)@{re.escape(clean_bot_user)}\b", r"\1", text, flags=re.IGNORECASE).strip()
+
+        if not text:
+            await telegram_bot.send_telegram_message(
+                token, chat_id,
+                "درود! بفرمایید، چطور می‌توانم کمکتان کنم؟ برای راهنمایی می‌توانید سوال خود را بپرسید یا از منو استفاده فرمایید.",
+                reply_to_message_id=msg_id
+            )
+            return
 
     # --- 3. Clear Chat History Command ---
     if text.strip().lower() in ("/clear", "/reset", "پاکسازی حافظه", "شروع مجدد", "reset"):
