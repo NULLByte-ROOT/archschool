@@ -272,7 +272,7 @@ def _toggle_completion(
 def list_assignments(
     completed: Optional[bool] = Query(None),
     course: Optional[str] = Query(None),
-    include_overdue: bool = Query(False),
+    include_overdue: bool = Query(True),
     db: Session = Depends(get_db),
     current: models.User = Depends(get_current_user),
 ):

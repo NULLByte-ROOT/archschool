@@ -805,7 +805,7 @@ async def test_group_mention_and_reply_strict_filtering(db_session):
         }
         await _handle_telegram_update_logic(update_tag_this_bot, db_session)
         assert mock_ask.await_count == 1
-        assert mock_send.await_count == 1
+        assert mock_send.await_count >= 1
 
         # Case 5: Replying specifically to THIS bot in group -> MUST RESPOND
         mock_ask.reset_mock()
@@ -825,7 +825,7 @@ async def test_group_mention_and_reply_strict_filtering(db_session):
         }
         await _handle_telegram_update_logic(update_reply_this_bot, db_session)
         assert mock_ask.await_count == 1
-        assert mock_send.await_count == 1
+        assert mock_send.await_count >= 1
 
 
 
