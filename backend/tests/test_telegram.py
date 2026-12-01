@@ -82,9 +82,10 @@ def test_universal_ai_tools_execution(db_session):
     db_session.commit()
 
     # 1. Student cannot add assignment
+    future_due = (datetime.utcnow() + timedelta(days=5)).strftime("%Y-%m-%d")
     res = ai_agent.execute_tool(
         "add_assignment",
-        {"title": "تمرین تستی", "due_date": "2026-12-01"},
+        {"title": "تمرین تستی", "due_date": future_due},
         db_session,
         student,
     )
@@ -94,7 +95,7 @@ def test_universal_ai_tools_execution(db_session):
     # 2. Admin can add assignment
     res_admin = ai_agent.execute_tool(
         "add_assignment",
-        {"title": "تمرین مجاز ادمین", "due_date": "2026-12-01", "subject": "هندسه"},
+        {"title": "تمرین مجاز ادمین", "due_date": future_due, "subject": "هندسه"},
         db_session,
         admin,
     )
@@ -308,7 +309,7 @@ def test_reminder_only_assignment_and_deduplication(db_session):
 
     res_add = ai_agent.execute_tool(
         "add_assignment",
-        {"title": "یادآوری آزمون جامع", "due_date": "2026-12-01", "is_reminder_only": True},
+        {"title": "یادآوری آزمون جامع", "due_date": (datetime.utcnow() + timedelta(days=5)).strftime("%Y-%m-%d"), "is_reminder_only": True},
         db_session,
         admin,
     )
@@ -826,6 +827,99 @@ async def test_group_mention_and_reply_strict_filtering(db_session):
         await _handle_telegram_update_logic(update_reply_this_bot, db_session)
         assert mock_ask.await_count == 1
         assert mock_send.await_count >= 1
+
+
+def test_linked_user_credentials_in_pv_context_only(db_session):
+    student = models.User(
+        username="ali_student",
+        code="XY98ZT",
+        role=models.ROLE_MEMBER,
+        telegram_id=777111222,
+        telegram_username="ali_tg",
+    )
+    db_session.add(student)
+    db_session.commit()
+
+    # In Private Chat: username + access code MUST be included
+    pv_ctx = ai_agent.build_live_school_context(db_session, current_user=student, is_private_chat=True)
+    assert "ali_student" in pv_ctx
+    assert "XY98ZT" in pv_ctx
+
+    # In Group Chat: access code MUST NEVER be exposed!
+    grp_ctx = ai_agent.build_live_school_context(db_session, current_user=student, is_private_chat=False)
+    assert "XY98ZT" not in grp_ctx
+    assert "هرگز" in grp_ctx
+
+
+@pytest.mark.asyncio
+async def test_owner_send_command_bot_voice_and_permissions(db_session):
+    from app.routers.telegram import _handle_telegram_update_logic
+
+    telegram_bot.set_bot_setting(db_session, "telegram_bot_token", "123456789:ABC-DEF")
+    telegram_bot.set_bot_setting(db_session, "ai_api_key", "fake_key")
+
+    owner = models.User(
+        username="sepehr_owner",
+        code="OWN123",
+        role=models.ROLE_OWNER,
+        is_admin=True,
+        telegram_id=1000001,
+        telegram_username="sepehr",
+    )
+    student = models.User(
+        username="reza_stu",
+        code="RZ4567",
+        role=models.ROLE_MEMBER,
+        telegram_id=2000002,
+        telegram_username="reza_tg",
+    )
+    db_session.add_all([owner, student])
+    db_session.commit()
+
+    with patch.object(telegram_bot, "send_telegram_message", new_callable=AsyncMock) as mock_send, \
+         patch.object(ai_agent, "generate_bot_voice_message", new_callable=AsyncMock) as mock_gen, \
+         patch.object(telegram_bot, "send_chat_action", new_callable=AsyncMock):
+
+        mock_send.return_value = True
+        mock_gen.return_value = ("سلام رضا جان! نام کاربریت reza_stu و کدت RZ4567 هست.", None)
+
+        # 1. Non-owner trying /send -> MUST BE DENIED
+        stu_update = {
+            "update_id": 5001,
+            "message": {
+                "message_id": 10,
+                "chat": {"id": student.telegram_id, "type": "private"},
+                "from": {"id": student.telegram_id, "username": "reza_tg"},
+                "text": "/send sepehr_owner سلام",
+            },
+        }
+        await _handle_telegram_update_logic(stu_update, db_session)
+        assert mock_gen.await_count == 0
+        assert any("فقط مخصوص مدیر ارشد" in (c.args[2] if len(c.args) > 2 else c.kwargs.get("text", "")) for c in mock_send.await_args_list)
+
+        mock_send.reset_mock()
+        mock_gen.reset_mock()
+
+        # 2. Owner sending /send reza_stu رمز و یوزرش رو بفرست -> MUST GENERATE & DELIVER
+        owner_update = {
+            "update_id": 5002,
+            "message": {
+                "message_id": 11,
+                "chat": {"id": owner.telegram_id, "type": "private"},
+                "from": {"id": owner.telegram_id, "username": "sepehr"},
+                "text": "/send reza_stu رمز و یوزرش که یادش رفته رو براش بفرست",
+            },
+        }
+        await _handle_telegram_update_logic(owner_update, db_session)
+        assert mock_gen.await_count == 1
+        assert mock_gen.await_args.kwargs["target_user"].id == student.id
+        assert mock_gen.await_args.kwargs["is_group"] is False
+
+        # Verify message was sent to student's telegram_id AND confirmation to owner
+        sent_chat_ids = [c.args[1] if len(c.args) > 1 else c.kwargs.get("chat_id") for c in mock_send.await_args_list]
+        assert student.telegram_id in sent_chat_ids
+        assert owner.telegram_id in sent_chat_ids
+
 
 
 

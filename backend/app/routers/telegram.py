@@ -83,6 +83,146 @@ class FetchModelsRequest(BaseModel):
     provider: Optional[str] = None
 
 
+def _resolve_send_target(
+    db: Session, query_str: str
+) -> Tuple[Optional[str], Optional[models.User], Optional[str]]:
+    """Resolve a target query from Owner's /send command into ('user'|'group', User|None, label)."""
+    q = (query_str or "").strip().lstrip("@").lower()
+    if not q:
+        return (None, None, None)
+    if q in ("گروه", "group", "گپ"):
+        return ("group", None, "گروه کلاس")
+
+    linked_users = (
+        db.query(models.User)
+        .filter(models.User.telegram_id.isnot(None))
+        .all()
+    )
+    # 1. Exact match on username, telegram_username, telegram_id, or user id
+    for u in linked_users:
+        uname = (u.username or "").strip().lower()
+        tname = (u.telegram_username or "").strip().lstrip("@").lower()
+        if q == uname or (tname and q == tname) or q == str(u.telegram_id) or q == str(u.id):
+            label = f"{u.username}" + (f" (@{u.telegram_username})" if u.telegram_username else "")
+            return ("user", u, label)
+
+    # 2. Partial match
+    for u in linked_users:
+        uname = (u.username or "").strip().lower()
+        tname = (u.telegram_username or "").strip().lstrip("@").lower()
+        if q in uname or (tname and q in tname):
+            label = f"{u.username}" + (f" (@{u.telegram_username})" if u.telegram_username else "")
+            return ("user", u, label)
+
+    return (None, None, None)
+
+
+def _build_send_target_keyboard(db: Session) -> Dict[str, Any]:
+    """Build inline keyboard of linked users + class group for /send."""
+    linked_users = (
+        db.query(models.User)
+        .filter(models.User.telegram_id.isnot(None))
+        .order_by(models.User.username.asc())
+        .all()
+    )
+    rows: List[List[Dict[str, str]]] = []
+    current_row: List[Dict[str, str]] = []
+    for u in linked_users:
+        if models.is_owner(u):
+            continue
+        btn_label = f"👤 {u.username}" + (f" (@{u.telegram_username})" if u.telegram_username else "")
+        current_row.append({"text": btn_label, "callback_data": f"send_pick:u:{u.id}"})
+        if len(current_row) == 2:
+            rows.append(current_row)
+            current_row = []
+    if current_row:
+        rows.append(current_row)
+
+    group_id = telegram_bot.get_bot_setting(db, "telegram_group_id")
+    if group_id:
+        rows.append([{"text": "📢 گروه کلاس", "callback_data": "send_pick:group"}])
+    rows.append([{"text": "❌ لغو", "callback_data": "send_pick:cancel"}])
+    return {"inline_keyboard": rows}
+
+
+async def _execute_owner_send(
+    db: Session,
+    token: str,
+    owner_chat_id: int,
+    reply_to_msg_id: Optional[int],
+    target_type: str,
+    target_user: Optional[models.User],
+    target_label: str,
+    instruction: str,
+) -> None:
+    """Generate a message in the bot's own AI voice and send it to the target user or group."""
+    asyncio.create_task(telegram_bot.send_chat_action(token, owner_chat_id, "typing"))
+
+    if target_type == "group":
+        dest_chat_id = telegram_bot.get_bot_setting(db, "telegram_group_id")
+        if not dest_chat_id:
+            await telegram_bot.send_telegram_message(
+                token, owner_chat_id,
+                "⚠️ شناسه گروه تلگرام هنوز در سیستم ثبت نشده است.",
+                reply_to_message_id=reply_to_msg_id,
+            )
+            return
+    else:
+        if not target_user or not target_user.telegram_id:
+            await telegram_bot.send_telegram_message(
+                token, owner_chat_id,
+                "⚠️ کاربر مورد نظر حساب تلگرام متصل ندارد.",
+                reply_to_message_id=reply_to_msg_id,
+            )
+            return
+        dest_chat_id = target_user.telegram_id
+
+    generated_text, err_msg = await ai_agent.generate_bot_voice_message(
+        db=db,
+        instruction=instruction,
+        target_user=target_user,
+        is_group=(target_type == "group"),
+    )
+    if err_msg or not generated_text:
+        await telegram_bot.send_telegram_message(
+            token, owner_chat_id,
+            err_msg or "⚠️ تولید پیام از زبان ربات با خطا مواجه شد.",
+            reply_to_message_id=reply_to_msg_id,
+        )
+        return
+
+    sent = await telegram_bot.send_telegram_message(
+        token, dest_chat_id, generated_text, parse_mode="HTML", mirror_pv=False
+    )
+    if not sent:
+        await telegram_bot.send_telegram_message(
+            token, owner_chat_id,
+            f"❌ ارسال پیام به <b>{target_label}</b> ناموفق بود (ممکن است کاربر ربات را استارت نکرده یا بلاک کرده باشد).",
+            reply_to_message_id=reply_to_msg_id,
+        )
+        return
+
+    # Save into target's chat history so the bot remembers what it said if they reply
+    try:
+        telegram_bot.save_chat_history(
+            db, int(dest_chat_id), role="assistant", content=generated_text,
+            user_id=target_user.id if target_user else None,
+        )
+    except Exception:
+        pass
+
+    safe_preview = generated_text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    await telegram_bot.send_telegram_message(
+        token, owner_chat_id,
+        f"✅ <b>پیام با موفقیت از زبان خودِ ربات ارسال شد!</b>\n"
+        f"👤 <b>مخاطب:</b> {target_label}\n\n"
+        f"💬 <b>متن ارسالی:</b>\n<blockquote>{safe_preview}</blockquote>",
+        parse_mode="HTML",
+        reply_to_message_id=reply_to_msg_id,
+        mirror_pv=False,
+    )
+
+
 async def _handle_telegram_update_logic(update: Dict[str, Any], db: Session) -> None:
     """Core update processor invoked in the background after 200 OK has been returned."""
     token = telegram_bot.get_bot_setting(db, "telegram_bot_token")
@@ -169,6 +309,41 @@ async def _handle_telegram_update_logic(update: Dict[str, Any], db: Session) -> 
             }
             await telegram_bot.edit_telegram_photo(
                 token, cb_chat_id, cb_msg_id, new_img, caption=new_caption, reply_markup=reply_kb
+            )
+            return
+
+        if cb_data.startswith("send_pick:"):
+            if not (cb_user and models.is_owner(cb_user)):
+                await telegram_bot.answer_callback_query(token, cb_id, text="⛔ فقط مدیر ارشد مجاز است.", show_alert=True)
+                return
+            import json
+            if cb_data == "send_pick:cancel":
+                telegram_bot.set_bot_setting(db, "owner_send_wizard_state", "")
+                await telegram_bot.answer_callback_query(token, cb_id, text="لغو شد.")
+                await telegram_bot.edit_telegram_message(token, cb_chat_id, cb_msg_id, "❌ ارسال پیام لغو شد.")
+                return
+            if cb_data == "send_pick:group":
+                state = {"target_type": "group", "target_user_id": None, "target_label": "گروه کلاس"}
+            elif cb_data.startswith("send_pick:u:"):
+                uid_str = cb_data.split(":", 2)[2]
+                target_u = db.query(models.User).filter(models.User.id == int(uid_str)).first() if uid_str.isdigit() else None
+                if not target_u:
+                    await telegram_bot.answer_callback_query(token, cb_id, text="کاربر پیدا نشد.", show_alert=True)
+                    return
+                label = f"{target_u.username}" + (f" (@{target_u.telegram_username})" if target_u.telegram_username else "")
+                state = {"target_type": "user", "target_user_id": target_u.id, "target_label": label}
+            else:
+                await telegram_bot.answer_callback_query(token, cb_id)
+                return
+
+            telegram_bot.set_bot_setting(db, "owner_send_wizard_state", json.dumps(state, ensure_ascii=False))
+            await telegram_bot.answer_callback_query(token, cb_id)
+            await telegram_bot.edit_telegram_message(
+                token, cb_chat_id, cb_msg_id,
+                f"✍️ قراره با زبون خودم به <b>{state['target_label']}</b> پیام بدم!\n\n"
+                f"بهم بگو چی بهش بگم یا چیکار کنم؟\n"
+                f"<i>(مثلاً: «تکالیف باقی‌مانده‌اش رو یادآوری کن» یا «رمز و یوزرنیمش که یادش رفته رو بفرست»)</i>\n\n"
+                f"برای لغو، /cancel بفرست."
             )
             return
 
@@ -316,6 +491,100 @@ async def _handle_telegram_update_logic(update: Dict[str, Any], db: Session) -> 
             )
             return
 
+        # Dedicated Owner VIP Command: /send (Send AI-voiced message to any student or group)
+        if text.strip().startswith("/send"):
+            if not is_owner_user:
+                await telegram_bot.send_telegram_message(
+                    token, chat_id, "⛔ دستور /send فقط مخصوص مدیر ارشد (Owner) است.", reply_to_message_id=msg_id
+                )
+                return
+
+            import json
+            raw_after = text.strip()[len("/send"):].strip()
+            if raw_after.startswith("@"):
+                parts = raw_after.split(None, 1)
+            else:
+                parts = raw_after.split(None, 1) if raw_after else []
+
+            if not parts:
+                telegram_bot.set_bot_setting(db, "owner_send_wizard_state", "")
+                kb = _build_send_target_keyboard(db)
+                await telegram_bot.send_telegram_message(
+                    token, chat_id,
+                    "📤 <b>ارسال پیام از زبان ربات</b>\n\n"
+                    "مخاطب مورد نظر را انتخاب کنید (یا دستور را یکجا بنویسید، مثلاً:\n"
+                    "<code>/send علی یادآوری کن تکلیف ریاضی مونده</code>):",
+                    reply_to_message_id=msg_id,
+                    reply_markup=kb,
+                    mirror_pv=False,
+                )
+                return
+
+            target_query = parts[0]
+            instruction = parts[1].strip() if len(parts) > 1 else ""
+            t_type, t_user, t_label = _resolve_send_target(db, target_query)
+            if not t_type:
+                kb = _build_send_target_keyboard(db)
+                await telegram_bot.send_telegram_message(
+                    token, chat_id,
+                    f"⚠️ کاربری با نام «{target_query}» که به ربات متصل باشد پیدا نشد.\n"
+                    "از لیست زیر مخاطب را انتخاب کنید:",
+                    reply_to_message_id=msg_id,
+                    reply_markup=kb,
+                    mirror_pv=False,
+                )
+                return
+
+            if instruction:
+                telegram_bot.set_bot_setting(db, "owner_send_wizard_state", "")
+                await _execute_owner_send(
+                    db, token, chat_id, msg_id, t_type, t_user, t_label or "", instruction
+                )
+                return
+            else:
+                state = {
+                    "target_type": t_type,
+                    "target_user_id": t_user.id if t_user else None,
+                    "target_label": t_label or "",
+                }
+                telegram_bot.set_bot_setting(db, "owner_send_wizard_state", json.dumps(state, ensure_ascii=False))
+                await telegram_bot.send_telegram_message(
+                    token, chat_id,
+                    f"✍️ قراره با زبون خودم به <b>{t_label}</b> پیام بدم!\n\n"
+                    f"بهم بگو چی بهش بگم یا چیکار کنم؟\n"
+                    f"<i>(مثلاً: «تکالیف باقی‌مانده‌اش رو یادآوری کن» یا «رمز و یوزرنیمش که یادش رفته رو بفرست»)</i>\n\n"
+                    f"برای لغو، /cancel بفرست.",
+                    reply_to_message_id=msg_id,
+                    mirror_pv=False,
+                )
+                return
+
+        # Check if Owner is currently in the middle of an interactive /send instruction
+        if is_owner_user:
+            pending_send_raw = telegram_bot.get_bot_setting(db, "owner_send_wizard_state", "")
+            if pending_send_raw:
+                if text.strip().lower() in ("/cancel", "لغو", "انصراف"):
+                    telegram_bot.set_bot_setting(db, "owner_send_wizard_state", "")
+                    await telegram_bot.send_telegram_message(
+                        token, chat_id, "❌ ارسال پیام لغو شد.", reply_to_message_id=msg_id, mirror_pv=False
+                    )
+                    return
+                if not text.strip().startswith("/"):
+                    import json
+                    try:
+                        st_data = json.loads(pending_send_raw)
+                        telegram_bot.set_bot_setting(db, "owner_send_wizard_state", "")
+                        t_type = st_data.get("target_type", "user")
+                        t_uid = st_data.get("target_user_id")
+                        t_label = st_data.get("target_label", "کاربر")
+                        t_user = db.query(models.User).filter(models.User.id == t_uid).first() if t_uid else None
+                        await _execute_owner_send(
+                            db, token, chat_id, msg_id, t_type, t_user, t_label, text.strip()
+                        )
+                        return
+                    except Exception:
+                        telegram_bot.set_bot_setting(db, "owner_send_wizard_state", "")
+
     # --- 2. Handle Group Chat Mention / Reply Check ---
     elif chat_type in ("group", "supergroup"):
         # Auto-learn group_id if not configured
@@ -387,6 +656,14 @@ async def _handle_telegram_update_logic(update: Dict[str, Any], db: Session) -> 
             await telegram_bot.send_telegram_message(
                 token, chat_id,
                 "درود! بفرمایید، چطور می‌توانم کمکتان کنم؟ برای راهنمایی می‌توانید سوال خود را بپرسید یا از منو استفاده فرمایید.",
+                reply_to_message_id=msg_id
+            )
+            return
+
+        if text.strip().startswith("/send"):
+            await telegram_bot.send_telegram_message(
+                token, chat_id,
+                "🔐 برای حفظ محرمانگی، دستور /send را فقط در چت خصوصی (پیوی) ربات استفاده کنید.",
                 reply_to_message_id=msg_id
             )
             return
@@ -514,6 +791,7 @@ async def _handle_telegram_update_logic(update: Dict[str, Any], db: Session) -> 
         conversation_history=history,
         is_recent=is_recent,
         on_503_callback=notify_user_queued,
+        is_private_chat=(chat_type == "private"),
     )
 
     # Persist user prompt and assistant response to chat history for multi-turn sessions

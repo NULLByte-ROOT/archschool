@@ -1018,7 +1018,11 @@ def _handle_ai_error(
 
 
 
-def build_live_school_context(db: Session, current_user: Optional[models.User] = None) -> str:
+def build_live_school_context(
+    db: Session,
+    current_user: Optional[models.User] = None,
+    is_private_chat: bool = True,
+) -> str:
     """Build rich in-memory context containing teachers, schedule, live leaderboard, and active assignments."""
     lines = []
     lines.append(school_knowledge.get_school_knowledge_prompt())
@@ -1101,6 +1105,20 @@ def build_live_school_context(db: Session, current_user: Optional[models.User] =
         lines.append(
             "\n🎨 دستور حیاتی نمودارها و گرافیک: هر زمان کاربر خواستار دیدن نمودار، کارنامه تصویری، چارت پیشرفت، عکس برنامه یا گفت «نمودار درست کن»، موظف هستی بلافاصله ابزار render_visual_card را فراخوانی کنی."
         )
+
+        # Linked account credentials (ONLY exposed in Private Chat to the authenticated owner of that account)
+        if current_user:
+            if is_private_chat:
+                lines.append(
+                    f"\n🔐 اطلاعات ورود حساب کاربری متصل‌شده (فقط در همین چت خصوصی قابل ارائه به خود کاربر):\n"
+                    f"  - نام کاربری (Username): {current_user.username}\n"
+                    f"  - کد ورود / رمز عبور (Access Code / Password): {current_user.code}\n"
+                    f"  📌 قانون: اگر این کاربر در همین چت خصوصی نام کاربری (یوزرنیم)، رمز عبور یا کد ورود خود را خواست، دقیقاً همین نام کاربری و کد ورود را با لحن همیشگی خودت به او تحویل بده."
+                )
+            else:
+                lines.append(
+                    "\n🔐 امنیت حساب در گروه عمومی: هرگز نام کاربری یا کد ورود (رمز) هیچ کاربری را در گروه عمومی فاش نکن. اگر کاربری رمز یا یوزرنیمش را در گروه خواست، بگو به پیوی (چت خصوصی) پیام بدهد تا برایش ارسال کنی."
+                )
     except Exception as exc:
         logger.warning("Could not build assignments context: %s", exc)
 
@@ -1117,6 +1135,7 @@ async def ask_universal_ai_agent(
     conversation_history: Optional[List[Dict[str, Any]]] = None,
     is_recent: bool = False,
     on_503_callback: Optional[Callable[[], Awaitable[None]]] = None,
+    is_private_chat: bool = True,
 ) -> Tuple[str, Dict[str, Any]]:
     """Universal OpenAI-compatible chat completions caller with Tools / Function Calling.
 
@@ -1154,7 +1173,7 @@ async def ask_universal_ai_agent(
     if prompts_cfg.get("persona_anchor") and prompts_cfg["persona_anchor"].strip():
         system_sections.append(prompts_cfg["persona_anchor"].strip())
 
-    live_context = build_live_school_context(db, current_user)
+    live_context = build_live_school_context(db, current_user, is_private_chat=is_private_chat)
     if live_context and live_context.strip():
         system_sections.append(f"اطلاعات زنده پایگاه داده مدرسه:\n{live_context.strip()}")
 
@@ -1576,4 +1595,130 @@ async def generate_ai_event_text(
             break
 
     return ""
+
+
+async def generate_bot_voice_message(
+    db: Session,
+    instruction: str,
+    target_user: Optional[models.User] = None,
+    is_group: bool = False,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Generate a message strictly in the bot's own AI persona/voice based on Owner's instruction.
+
+    Gives the AI full access to the target student's live context (username, access code,
+    pending tasks, rank) when sending to a private chat so it can fulfill requests like
+    'remind them of homework' or 'send their forgotten username and password' natively.
+
+    Returns (generated_text, error_message).
+    """
+    from . import telegram_bot
+
+    api_key = telegram_bot.get_bot_setting(db, "ai_api_key") or telegram_bot.get_bot_setting(db, "gemini_api_key")
+    if not api_key:
+        return (None, "⚠️ کلید هوش مصنوعی در سرور مدرسه تنظیم نشده است.")
+
+    provider = telegram_bot.get_bot_setting(db, "ai_provider", "openrouter")
+    def_base, def_model = telegram_bot.get_provider_defaults(provider)
+    base_url = telegram_bot.get_bot_setting(db, "ai_base_url") or def_base
+    model_name = telegram_bot.get_bot_setting(db, "ai_model") or def_model
+
+    clean_model = model_name.strip() if model_name else "openai/gpt-4o-mini"
+    endpoint_url = base_url.rstrip("/")
+    if not endpoint_url.endswith("/chat/completions"):
+        endpoint_url = f"{endpoint_url}/chat/completions"
+
+    is_gemini = "generativelanguage.googleapis.com" in endpoint_url or "googleapis.com" in endpoint_url or "gemini" in clean_model.lower()
+    if "archschool.vidxsepehr.ir/gemini" in endpoint_url:
+        endpoint_url = endpoint_url.replace(
+            "https://archschool.vidxsepehr.ir/gemini",
+            "https://generativelanguage.googleapis.com",
+        )
+
+    prompts_cfg = get_ai_prompts_and_config(db)
+    system_sections: List[str] = []
+    if prompts_cfg.get("system_prompt") and prompts_cfg["system_prompt"].strip():
+        system_sections.append(prompts_cfg["system_prompt"].strip())
+    if prompts_cfg.get("persona_anchor") and prompts_cfg["persona_anchor"].strip():
+        system_sections.append(prompts_cfg["persona_anchor"].strip())
+
+    live_context = build_live_school_context(db, target_user, is_private_chat=(not is_group))
+    if live_context and live_context.strip():
+        system_sections.append(f"اطلاعات زنده پایگاه داده مدرسه:\n{live_context.strip()}")
+
+    target_desc = "گروه عمومی کلاس" if is_group else (
+        f"دانش‌آموز «{target_user.username}» در چت خصوصی (پیوی)" if target_user else "کاربر"
+    )
+    system_sections.append(
+        "🎭 دستور ویژه ارسال پیام از زبان خودت:\n"
+        f"تو باید الان یک پیام مستقیم برای {target_desc} بنویسی.\n"
+        "قوانین الزامی:\n"
+        "۱. پیام باید صد در صد از زبان خودِ تو (با لحن، شخصیت، ایموجی‌ها و تکیه‌کلام‌های همیشگی خودت به عنوان ربات مدرسه) نوشته شود.\n"
+        "۲. به هیچ عنوان نگو «مدیر گفت»، «طبق دستور ادمین» یا «به من گفتند بهت بگم». طوری بنویس که انگار خودت به صورت طبیعی داری با او صحبت می‌کنی.\n"
+        "۳. اگر در دستور خواسته شده نام کاربری و رمز/کد ورودش را بفرستی، حتماً اطلاعات دقیق ورود او را از بخش اطلاعات حساب کاربری بالا بردار و در پیام بگذار.\n"
+        "۴. اگر در دستور خواسته شده تکالیفش را یادآوری کنی، دقیقاً تکالیف جاری باقی‌مانده او را از لیست بالا چک کن و بنویس.\n"
+        "۵. فقط و فقط متن نهایی پیام آمادهٔ ارسال را خروجی بده (بدون هیچ مقدمه، توضیح اضافه یا علامت نقل‌قول)."
+    )
+
+    headers = {
+        "Authorization": f"Bearer {api_key.strip()}",
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    }
+    if "openrouter.ai" in endpoint_url:
+        headers["HTTP-Referer"] = "https://archschool.vidxsepehr.ir"
+        headers["X-Title"] = "ArchSchool Assistant"
+
+    payload = {
+        "model": clean_model,
+        "messages": [
+            {"role": "system", "content": "\n\n".join(system_sections)},
+            {"role": "user", "content": f"دستور و هدف پیام:\n{instruction.strip()}"},
+        ],
+        "temperature": prompts_cfg.get("temperature", 0.75),
+        "max_tokens": prompts_cfg.get("max_tokens", 1000),
+    }
+
+    use_warp = is_gemini and (get_warp_proxy_url() is not None)
+    client = get_warp_client() if use_warp else get_shared_client()
+    last_status = 500
+    last_text = ""
+
+    for attempt in range(1, 16):
+        try:
+            resp = await client.post(endpoint_url, json=payload, headers=headers)
+            if resp.status_code == 200:
+                data = resp.json()
+                choices = data.get("choices", [])
+                if choices:
+                    content = (choices[0].get("message", {}).get("content") or "").strip()
+                    if content:
+                        return (content, None)
+                return (None, "⚠️ مدل هوش مصنوعی پاسخ خالی برگرداند.")
+            last_status = resp.status_code
+            last_text = resp.text
+            if _is_503_error(resp.status_code, resp.text) and attempt < 15:
+                await asyncio.sleep(3.0)
+                continue
+            if attempt < 3 and _is_busy_error(resp.status_code, resp.text):
+                await asyncio.sleep(2.0)
+                continue
+            break
+        except (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout):
+            if use_warp:
+                use_warp = False
+                client = get_shared_client()
+                continue
+            if attempt < 3:
+                await asyncio.sleep(2.0)
+                continue
+            return (None, "⚠️ خطا در برقراری ارتباط با سرور هوش مصنوعی.")
+        except Exception as exc:
+            logger.warning("generate_bot_voice_message attempt %s failed: %s", attempt, exc)
+            if attempt < 3:
+                await asyncio.sleep(2.0)
+                continue
+            return (None, f"⚠️ خطا در تولید پیام: {exc}")
+
+    return (None, _format_friendly_ai_error(last_status, last_text))
+
 
