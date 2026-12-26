@@ -626,5 +626,20 @@ class OverdueFollowupNotification(Base):
     processed_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 
+class TelegramGroupMessage(Base):
+    """Rolling log of recent group chat messages for AI chat summarization."""
+
+    __tablename__ = "telegram_group_messages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    chat_id = Column(BigInteger, nullable=False, index=True)
+    sender_id = Column(BigInteger, nullable=True)
+    sender_name = Column(String(120), nullable=False)
+    sender_username = Column(String(100), nullable=True)
+    content = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+
+
+
 
 

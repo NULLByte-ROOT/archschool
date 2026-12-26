@@ -202,8 +202,52 @@ OPENAI_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "add_assignments_batch",
+            "description": "ثبت مستقیم یک یا چند تکلیف، امتحان، پروژه یا یادآوری به صورت یکجا در دیتابیس مدرسه (بدون باز کردن منوی دکمه‌ای). هر زمان ادمین یا مالک یک لیست یا حتی یک تکلیف را همراه با موضوع/درس و تاریخ/مهلت نوشت و گفت «اینا رو اد کن / اضافه کن / ثبت کن»، حتماً باید مستقیماً این ابزار را صدا بزنی و همه را با هم ثبت کنی.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "description": "لیست تکالیف برای ثبت مستقیم در دیتابیس",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {
+                                    "type": "string",
+                                    "description": "عنوان دقیق تکلیف یا تمرین",
+                                },
+                                "subject": {
+                                    "type": "string",
+                                    "description": "نام درس یا موضوع (مثلاً ریاضی، فیزیک، شیمی، طراحی وب، عربی، زبان و...)",
+                                },
+                                "due_date": {
+                                    "type": "string",
+                                    "description": "تاریخ یا روز مهلت تحویل (مثل فردا، شنبه، دوشنبه، 1405/10/08، 6 دی، یا 2026-12-28؛ اگر مهلت ندارد خالی بگذارید)",
+                                },
+                                "description": {
+                                    "type": "string",
+                                    "description": "توضیحات تکمیلی یا شماره صفحات (اختیاری)",
+                                },
+                                "subtype": {
+                                    "type": "string",
+                                    "enum": ["homework", "exam", "practical", "reminder"],
+                                    "description": "نوع مورد: homework (تکلیف)، exam (امتحان/کوییز)، practical (پروژه/عملی)، reminder (یادآوری)",
+                                },
+                            },
+                            "required": ["title", "subject"],
+                        },
+                    },
+                },
+                "required": ["items"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "open_add_homework_wizard",
-            "description": "باز کردن و ارسال منوی تعاملی و دکمه‌ای هوشمند برای افزودن یا ثبت تکلیف، مشق، امتحان، پروژه یا یادآوری جدید در مدرسه. هر زمان کاربر تمایل به ایجاد، ثبت، تعریف، یا افزودن تکلیف یا یادآوری جدید داشت، این ابزار را فراخوانی کن.",
+            "description": "باز کردن منوی دکمه‌ای گام‌به‌گام برای افزودن تکلیف. فقط زمانی این ابزار را فراخوانی کن که کاربر هیچ لیست یا جزئیاتی (عنوان، موضوع، تاریخ) ننوشته باشد و صرفاً بگوید «میخوام تکلیف اضافه کنم» یا «منو رو باز کن». اگر کاربر لیست یا جزئیات تکالیف را فرستاده بود، هرگز منو را باز نکن و مستقیماً ابزار add_assignments_batch را صدا بزن.",
             "parameters": {
                 "type": "object",
                 "properties": {},
@@ -600,12 +644,7 @@ def execute_tool(
             if not title:
                 return {"success": False, "error": "عنوان تکلیف الزامی است."}
 
-            due_dt = None
-            if due_str:
-                try:
-                    due_dt = datetime.fromisoformat(due_str.replace("Z", "+00:00"))
-                except Exception:
-                    due_dt = datetime.now(timezone.utc)
+            due_dt = school_knowledge.parse_flexible_due_date(due_str) if due_str else None
 
             subj_info = school_knowledge.resolve_subject(subject)
             s_id = subj_info["id"] if subj_info else subject
@@ -637,6 +676,87 @@ def execute_tool(
                 "success": True,
                 "message": f"تکلیف '{title}' با موفقیت توسط {current_user.username} در اپلیکیشن ثبت شد و امتیاز فعالیت به شما تعلق گرفت!",
                 "assignment_id": new_assignment.id,
+            }
+
+        elif name == "add_assignments_batch":
+            if not current_user or not (current_user.is_admin or current_user.role in ("admin", "owner")):
+                return {
+                    "success": False,
+                    "error": "عدم دسترسی! در اپلیکیشن ArchSchool فقط ادمین یا مالک مدرسه مجاز به ثبت تکلیف جدید هستند.",
+                }
+
+            raw_items = args.get("items") or []
+            if not isinstance(raw_items, list) or not raw_items:
+                return {"success": False, "error": "لیست تکالیف برای ثبت ارسال نشده است."}
+
+            from ..routers.assignments import _record_daily_activity
+            from .. import notifications
+
+            created_objs = []
+            created_summary = []
+
+            for entry in raw_items:
+                if not isinstance(entry, dict):
+                    continue
+                title = (entry.get("title") or "").strip()
+                subject = (entry.get("subject") or "عمومی").strip()
+                due_str = (entry.get("due_date") or "").strip()
+                description = (entry.get("description") or "").strip()
+                subtype = (entry.get("subtype") or "homework").strip().lower()
+                if subtype not in ("homework", "exam", "practical", "reminder"):
+                    subtype = "homework"
+                is_reminder = subtype == "reminder"
+
+                if not title:
+                    continue
+
+                due_dt = school_knowledge.parse_flexible_due_date(due_str) if due_str else None
+                subj_info = school_knowledge.resolve_subject(subject)
+                s_id = subj_info["id"] if subj_info else subject
+                s_name = subj_info["name"] if subj_info else subject
+                # Strip leading emoji if present in subject name for clean category/course
+                clean_subj = s_name.split(" ", 1)[-1] if " " in s_name and ord(s_name[0]) > 127 and len(s_name.split(" ", 1)[0]) <= 3 else s_name
+
+                new_assignment = models.Assignment(
+                    title=title,
+                    description=description,
+                    due_date=due_dt,
+                    subject_id=s_id,
+                    category=clean_subj,
+                    course=clean_subj,
+                    subtype=subtype,
+                    is_reminder_only=is_reminder,
+                    owner_id=current_user.id,
+                    creator_id=current_user.id,
+                )
+                db.add(new_assignment)
+                created_objs.append(new_assignment)
+                due_disp = school_knowledge.format_iran_datetime(due_dt) if due_dt else "بدون مهلت خاص"
+                created_summary.append({
+                    "title": title,
+                    "subject": clean_subj,
+                    "due_display": due_disp,
+                    "subtype": subtype,
+                })
+
+            if not created_objs:
+                return {"success": False, "error": "هیچ تکلیف معتبری در لیست پیدا نشد."}
+
+            _record_daily_activity(db, current_user.id, datetime.utcnow(), len(created_objs))
+            db.commit()
+            for obj in created_objs:
+                db.refresh(obj)
+                created_summary[created_objs.index(obj)]["id"] = obj.id
+                try:
+                    notifications.notify_new_assignment(db, obj)
+                except Exception:
+                    pass
+
+            return {
+                "success": True,
+                "added_count": len(created_objs),
+                "items": created_summary,
+                "message": f"تعداد {len(created_objs)} تکلیف با موفقیت در اپلیکیشن ثبت شدند!",
             }
 
         elif name == "toggle_assignment_completion":
@@ -1371,6 +1491,21 @@ async def ask_universal_ai_agent(
                     err = last_tool_output.get("error") or last_tool_output.get("message") or "تکلیفی برای تغییر پیدا نشد."
                     return (err, meta)
 
+            if len(tool_calls) == 1 and last_fn_name == "add_assignments_batch":
+                if last_tool_output.get("success"):
+                    added_items = last_tool_output.get("items") or []
+                    lines_out = [
+                        f"✅ <b>تعداد {len(added_items)} تکلیف با موفقیت در اپلیکیشن ثبت شد!</b>\n"
+                    ]
+                    for idx, it in enumerate(added_items, 1):
+                        lines_out.append(
+                            f"{idx}. 📝 <b>{it.get('title')}</b> — 📚 {it.get('subject')} (⏰ {it.get('due_display')})"
+                        )
+                    return ("\n".join(lines_out), meta)
+                else:
+                    err = last_tool_output.get("error") or last_tool_output.get("message") or "خطا در ثبت تکالیف."
+                    return (f"⚠️ {err}", meta)
+
             # Fast follow-up request for read-only queries (schedule, status, leaderboard)
             if prompts_cfg.get("followup_anchor"):
                 messages.append({
@@ -1720,5 +1855,140 @@ async def generate_bot_voice_message(
             return (None, f"⚠️ خطا در تولید پیام: {exc}")
 
     return (None, _format_friendly_ai_error(last_status, last_text))
+
+
+async def summarize_group_messages(
+    db: Session,
+    chat_id: int,
+    limit: int = 100,
+    user_instruction: str = "",
+    on_503_callback: Optional[Callable[[], Awaitable[None]]] = None,
+) -> str:
+    """Summarize the latest `limit` (default 100) group chat messages using the bot's AI persona."""
+    from . import telegram_bot
+
+    messages_log = telegram_bot.get_recent_group_messages(db, chat_id, limit=limit)
+    if not messages_log:
+        return "📭 هنوز پیامی از گفتگوی گروه ذخیره نشده است. از همین لحظه پیام‌های گروه ثبت می‌شوند تا در درخواست‌های بعدی خلاصه کنم!"
+
+    api_key = telegram_bot.get_bot_setting(db, "ai_api_key") or telegram_bot.get_bot_setting(db, "gemini_api_key")
+    if not api_key:
+        return "⚠️ کلید هوش مصنوعی در سرور مدرسه تنظیم نشده است."
+
+    provider = telegram_bot.get_bot_setting(db, "ai_provider", "openrouter")
+    def_base, def_model = telegram_bot.get_provider_defaults(provider)
+    base_url = telegram_bot.get_bot_setting(db, "ai_base_url") or def_base
+    model_name = telegram_bot.get_bot_setting(db, "ai_model") or def_model
+
+    clean_model = model_name.strip() if model_name else "openai/gpt-4o-mini"
+    endpoint_url = base_url.rstrip("/")
+    if not endpoint_url.endswith("/chat/completions"):
+        endpoint_url = f"{endpoint_url}/chat/completions"
+
+    is_gemini = "generativelanguage.googleapis.com" in endpoint_url or "googleapis.com" in endpoint_url or "gemini" in clean_model.lower()
+    if "archschool.vidxsepehr.ir/gemini" in endpoint_url:
+        endpoint_url = endpoint_url.replace(
+            "https://archschool.vidxsepehr.ir/gemini",
+            "https://generativelanguage.googleapis.com",
+        )
+
+    prompts_cfg = get_ai_prompts_and_config(db)
+    system_sections: List[str] = []
+    if prompts_cfg.get("system_prompt") and prompts_cfg["system_prompt"].strip():
+        system_sections.append(prompts_cfg["system_prompt"].strip())
+    if prompts_cfg.get("persona_anchor") and prompts_cfg["persona_anchor"].strip():
+        system_sections.append(prompts_cfg["persona_anchor"].strip())
+
+    system_sections.append(
+        f"📋 مأموریت فعلی: خلاصه‌سازی {len(messages_log)} پیام اخیر گروه کلاس.\n"
+        "قوانین خروجی:\n"
+        "۱. با لحن و شخصیت همیشگی خودت یک خلاصه تمیز، خوانا و کوتاه بنویس.\n"
+        "۲. موضوعات اصلی مطرح‌شده، تصمیم‌ها، سوالات مهم و نکات جالب گفتگو را به صورت بولت‌پوینت دسته‌بندی کن.\n"
+        "۳. اگر بحث درسی یا تکلیفی مطرح شده، حتماً به صورت کوتاه اشاره کن.\n"
+        "۴. متن را بیش از حد طولانی و خسته‌کننده نکن."
+    )
+
+    formatted_log = "\n".join(
+        f"[{m['time']}] {m['sender']}: {m['content']}" for m in messages_log
+    )
+    user_msg = (
+        f"درخواست کاربر: {user_instruction or 'خلاصه چت'}\n\n"
+        f"متن {len(messages_log)} پیام اخیر گروه:\n"
+        f"{formatted_log}"
+    )
+
+    headers = {
+        "Authorization": f"Bearer {api_key.strip()}",
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    }
+    if "openrouter.ai" in endpoint_url:
+        headers["HTTP-Referer"] = "https://archschool.vidxsepehr.ir"
+        headers["X-Title"] = "ArchSchool Assistant"
+
+    payload = {
+        "model": clean_model,
+        "messages": [
+            {"role": "system", "content": "\n\n".join(system_sections)},
+            {"role": "user", "content": user_msg},
+        ],
+        "temperature": 0.6,
+        "max_tokens": 1100,
+    }
+
+    use_warp = is_gemini and (get_warp_proxy_url() is not None)
+    client = get_warp_client() if use_warp else get_shared_client()
+    last_status = 500
+    last_text = ""
+    notified_503 = False
+    max_attempts = 30
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            resp = await client.post(endpoint_url, json=payload, headers=headers)
+            if resp.status_code == 200:
+                data = resp.json()
+                choices = data.get("choices", [])
+                if choices:
+                    content = (choices[0].get("message", {}).get("content") or "").strip()
+                    if content:
+                        return f"📝 <b>خلاصه {len(messages_log)} پیام اخیر گروه:</b>\n\n{content}"
+                return "⚠️ پاسخی از هوش مصنوعی برای خلاصه چت دریافت نشد."
+            last_status = resp.status_code
+            last_text = resp.text
+            if _is_503_error(resp.status_code, resp.text):
+                if not notified_503:
+                    notified_503 = True
+                    if on_503_callback:
+                        try:
+                            await on_503_callback()
+                        except Exception:
+                            pass
+                if attempt < max_attempts:
+                    await asyncio.sleep(3.0)
+                    continue
+                break
+            if attempt < 3 and _is_busy_error(resp.status_code, resp.text):
+                await asyncio.sleep(2.0)
+                continue
+            break
+        except (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout):
+            if use_warp:
+                use_warp = False
+                client = get_shared_client()
+                continue
+            if attempt < 3:
+                await asyncio.sleep(2.0)
+                continue
+            return _format_friendly_ai_error(504, "Connection error")
+        except Exception as exc:
+            logger.warning("summarize_group_messages attempt %s failed: %s", attempt, exc)
+            if attempt < 3:
+                await asyncio.sleep(2.0)
+                continue
+            return _format_friendly_ai_error(504, str(exc))
+
+    return _format_friendly_ai_error(last_status, last_text)
+
 
 

@@ -45,6 +45,109 @@ def gregorian_to_jalali(gy: int, gm: int, gd: int) -> Tuple[int, int, int]:
     return jy, jm, jd
 
 
+def jalali_to_gregorian(jy: int, jm: int, jd: int) -> Tuple[int, int, int]:
+    """Convert Jalali (jy, jm, jd) to Gregorian (gy, gm, gd)."""
+    jy += 1595
+    days = -355668 + (365 * jy) + ((jy // 33) * 8) + (((jy % 33) + 3) // 4) + jd
+    if jm < 7:
+        days += (jm - 1) * 31
+    else:
+        days += ((jm - 7) * 30) + 186
+    gy = 400 * (days // 146097)
+    days %= 146097
+    if days > 36524:
+        days -= 1
+        gy += 100 * (days // 36524)
+        days %= 36524
+        if days >= 365:
+            days += 1
+    gy += 4 * (days // 1461)
+    days %= 1461
+    if days > 365:
+        gy += (days - 1) // 365
+        days = (days - 1) % 365
+    gd = days + 1
+    sal_a = [0, 31, 29 if ((gy % 4 == 0 and gy % 100 != 0) or (gy % 400 == 0)) else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    gm = 0
+    while gm < 13 and gd > sal_a[gm]:
+        gd -= sal_a[gm]
+        gm += 1
+    return gy, gm, gd
+
+
+def _to_ascii_digits(text: str) -> str:
+    trans = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+    return (text or "").translate(trans)
+
+
+def parse_flexible_due_date(date_str: Optional[str]) -> Optional[datetime]:
+    """Parse ISO, Gregorian, Jalali (YYYY/MM/DD or '6 دی'), or Persian weekday due dates into UTC datetime."""
+    if not date_str:
+        return None
+    raw = _to_ascii_digits(date_str).strip()
+    lower = raw.lower()
+    if not raw or lower in ("none", "null", "ندارد", "بدون مهلت", "بدون تاریخ"):
+        return None
+
+    import re
+
+    # 1. Explicit ISO datetime with time (e.g. 2026-12-28T23:59:00)
+    if "T" in raw or re.match(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}", raw):
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            return dt.replace(tzinfo=None)
+        except Exception:
+            pass
+
+    # 2. Numeric YYYY/MM/DD or YYYY-MM-DD (Gregorian or Jalali)
+    m_full = re.search(r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})", raw)
+    if m_full:
+        y, m, d = int(m_full.group(1)), int(m_full.group(2)), int(m_full.group(3))
+        try:
+            if 1300 <= y <= 1550:
+                gy, gm, gd = jalali_to_gregorian(y, m, d)
+            else:
+                gy, gm, gd = y, m, d
+            iran_due = datetime(gy, gm, gd, 23, 59, 0)
+            return iran_due - timedelta(hours=3.5)
+        except Exception:
+            pass
+
+    # 3. Jalali day + Persian month name (e.g. "6 دی" or "15 بهمن")
+    now_iran = get_iran_now()
+    cur_jy, cur_jm, _ = gregorian_to_jalali(now_iran.year, now_iran.month, now_iran.day)
+    for idx, m_name in enumerate(PERSIAN_MONTHS):
+        if idx == 0 or not m_name:
+            continue
+        if m_name in raw:
+            dm = re.search(r"(\d{1,2})", raw)
+            if dm:
+                jd = int(dm.group(1))
+                jy = cur_jy + (1 if idx < cur_jm - 2 else 0)
+                try:
+                    gy, gm, gd = jalali_to_gregorian(jy, idx, jd)
+                    iran_due = datetime(gy, gm, gd, 23, 59, 0)
+                    return iran_due - timedelta(hours=3.5)
+                except Exception:
+                    pass
+
+    # 4. Persian relative/weekday words (امروز, فردا, پس‌فردا, شنبه..جمعه)
+    has_next_week = any(k in lower for k in ("هفته بعد", "هفته آینده", "هفته دیگه"))
+    day_keywords = (
+        "امروز", "فردا", "پس‌فردا", "پس فردا",
+        "شنبه", "یکشنبه", "دوشنبه", "سه‌شنبه", "سه شنبه", "چهارشنبه", "پنج‌شنبه", "پنج شنبه", "جمعه",
+    )
+    if any(k in lower for k in day_keywords):
+        start_utc, _, _, _ = resolve_target_day_bounds(raw)
+        target_iran = start_utc + timedelta(hours=3.5)
+        if has_next_week and (target_iran.date() - now_iran.date()).days < 7:
+            target_iran = target_iran + timedelta(days=7)
+        iran_due = datetime(target_iran.year, target_iran.month, target_iran.day, 23, 59, 0)
+        return iran_due - timedelta(hours=3.5)
+
+    return None
+
+
 PERSIAN_MONTHS = [
     "",
     "فروردین",

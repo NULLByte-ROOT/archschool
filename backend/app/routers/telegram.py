@@ -591,6 +591,21 @@ async def _handle_telegram_update_logic(update: Dict[str, Any], db: Session) -> 
         if not telegram_bot.get_bot_setting(db, "telegram_group_id"):
             telegram_bot.set_bot_setting(db, "telegram_group_id", str(chat_id))
 
+        # Log every group message into the rolling 150-message buffer for AI chat summarization
+        if not from_user.get("is_bot") and not text.strip().startswith("/"):
+            first_n = (from_user.get("first_name") or "").strip()
+            last_n = (from_user.get("last_name") or "").strip()
+            full_tg_name = f"{first_n} {last_n}".strip()
+            sender_label = (user.username if user else None) or full_tg_name or from_username or "کاربر"
+            telegram_bot.save_group_message(
+                db=db,
+                chat_id=chat_id,
+                sender_id=from_id,
+                sender_name=sender_label,
+                sender_username=from_username,
+                content=text,
+            )
+
         # Fetch or resolve bot's own identity (id and username)
         bot_identity = await telegram_bot.get_or_sync_bot_identity(db, token)
         bot_id = bot_identity.get("id")
@@ -666,6 +681,59 @@ async def _handle_telegram_update_logic(update: Dict[str, Any], db: Session) -> 
                 "🔐 برای حفظ محرمانگی، دستور /send را فقط در چت خصوصی (پیوی) ربات استفاده کنید.",
                 reply_to_message_id=msg_id
             )
+            return
+
+        # Group Chat 100-Message AI Summary Handler
+        lower_grp = text.strip().lower()
+        is_summary_req = (
+            lower_grp.startswith("/summary")
+            or any(
+                k in lower_grp
+                for k in (
+                    "خلاصه چت",
+                    "خلاصه گپ",
+                    "خلاصه گفتگو",
+                    "خلاصه پیام",
+                    "چت رو خلاصه",
+                    "گپ رو خلاصه",
+                    "خلاصه ی چت",
+                    "خلاصه‌ چت",
+                    "۱۰۰ پیام",
+                    "100 پیام",
+                )
+            )
+        )
+        if is_summary_req:
+            asyncio.create_task(telegram_bot.send_chat_action(token, chat_id, "typing"))
+            sum_queue_id: Optional[int] = None
+
+            async def _notify_sum_queued() -> None:
+                nonlocal sum_queue_id
+                if sum_queue_id is not None:
+                    return
+                sum_queue_id = await telegram_bot.send_telegram_message_get_id(
+                    token=token,
+                    chat_id=chat_id,
+                    text="⏳ در حال آماده‌سازی خلاصه چت گروه... سرور زیر بار ترافیک است، چند لحظه دیگر ارسال می‌شود.",
+                    reply_to_message_id=msg_id,
+                )
+
+            summary_reply = await ai_agent.summarize_group_messages(
+                db=db,
+                chat_id=chat_id,
+                limit=100,
+                user_instruction=text,
+                on_503_callback=_notify_sum_queued,
+            )
+            edited = False
+            if sum_queue_id:
+                edited = await telegram_bot.edit_telegram_message(
+                    token, chat_id, sum_queue_id, summary_reply, parse_mode="HTML"
+                )
+            if not edited:
+                await telegram_bot.send_telegram_message(
+                    token, chat_id, summary_reply, parse_mode="HTML", reply_to_message_id=msg_id
+                )
             return
 
     # --- 3. Clear Chat History Command ---

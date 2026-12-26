@@ -921,6 +921,108 @@ async def test_owner_send_command_bot_voice_and_permissions(db_session):
         assert owner.telegram_id in sent_chat_ids
 
 
+@pytest.mark.asyncio
+async def test_group_message_logging_and_100_summary(db_session):
+    from app.routers.telegram import _handle_telegram_update_logic
+
+    telegram_bot.set_bot_setting(db_session, "telegram_bot_token", "123456789:ABC-DEF")
+    telegram_bot.set_bot_setting(db_session, "telegram_bot_username", "ArchSchoolBot")
+    telegram_bot.set_bot_setting(db_session, "telegram_bot_id", "123456789")
+    telegram_bot.set_bot_setting(db_session, "ai_api_key", "fake_key")
+
+    group_id = -1009988776655
+
+    with patch.object(telegram_bot, "send_telegram_message", new_callable=AsyncMock) as mock_send, \
+         patch.object(ai_agent, "summarize_group_messages", new_callable=AsyncMock) as mock_sum, \
+         patch.object(telegram_bot, "send_chat_action", new_callable=AsyncMock):
+
+        mock_send.return_value = True
+        mock_sum.return_value = "📝 خلاصه ۱۰۰ پیام اخیر: بچه‌ها درباره تمرین ریاضی صحبت کردند."
+
+        # 1. Normal group messages (bot NOT tagged) must still be logged!
+        for i in range(1, 4):
+            chatter = {
+                "update_id": 6000 + i,
+                "message": {
+                    "message_id": i,
+                    "chat": {"id": group_id, "type": "supergroup"},
+                    "from": {"id": 10 + i, "first_name": f"Ali{i}", "username": f"ali_{i}"},
+                    "text": f"پیام تستی شماره {i} در گروه",
+                },
+            }
+            await _handle_telegram_update_logic(chatter, db_session)
+
+        assert mock_send.await_count == 0
+        logged = telegram_bot.get_recent_group_messages(db_session, group_id, limit=100)
+        assert len(logged) == 3
+        assert logged[0]["content"] == "پیام تستی شماره 1 در گروه"
+
+        # 2. Tagging bot asking for chat summary triggers 100-message summary
+        summary_update = {
+            "update_id": 6100,
+            "message": {
+                "message_id": 10,
+                "chat": {"id": group_id, "type": "supergroup"},
+                "from": {"id": 11, "first_name": "Ali1", "username": "ali_1"},
+                "text": "@ArchSchoolBot خلاصه چت رو بفرست",
+                "entities": [{"type": "mention", "offset": 0, "length": 14}],
+            },
+        }
+        await _handle_telegram_update_logic(summary_update, db_session)
+        assert mock_sum.await_count == 1
+        assert mock_sum.await_args.kwargs["limit"] == 100
+        assert mock_send.await_count == 1
+
+
+def test_add_assignments_batch_and_flexible_dates(db_session):
+    from app.services import school_knowledge
+
+    # 1. Test flexible date parser (Jalali, ISO, Persian relative)
+    dt_jalali = school_knowledge.parse_flexible_due_date("۱۴۰۵/۱۰/۱۰")
+    assert dt_jalali is not None
+    dt_iso = school_knowledge.parse_flexible_due_date("2026-12-30")
+    assert dt_iso is not None
+    dt_tomorrow = school_knowledge.parse_flexible_due_date("فردا")
+    assert dt_tomorrow is not None
+    assert school_knowledge.parse_flexible_due_date("ندارد") is None
+
+    admin = models.User(username="batch_admin", code="BADM01", is_admin=True, role=models.ROLE_ADMIN)
+    student = models.User(username="batch_stu", code="BSTU01", role=models.ROLE_MEMBER)
+    db_session.add_all([admin, student])
+    db_session.commit()
+
+    # 2. Non-admin cannot batch-add assignments
+    denied = ai_agent.execute_tool(
+        "add_assignments_batch",
+        {"items": [{"title": "تست", "subject": "ریاضی"}]},
+        db_session,
+        student,
+    )
+    assert denied["success"] is False
+
+    # 3. Admin can batch-add multiple assignments with dates & subjects directly
+    res = ai_agent.execute_tool(
+        "add_assignments_batch",
+        {
+            "items": [
+                {"title": "حل تمرین صفحه ۴۵", "subject": "ریاضی", "due_date": "فردا", "subtype": "homework"},
+                {"title": "کوییز فصل ۳", "subject": "فیزیک", "due_date": "۱۴۰۵/۱۰/۱۵", "subtype": "exam"},
+                {"title": "پروژه صفحه وب", "subject": "طراحی وب", "due_date": "2026-12-31", "subtype": "practical"},
+            ]
+        },
+        db_session,
+        admin,
+    )
+    assert res["success"] is True
+    assert res["added_count"] == 3
+    assert len(res["items"]) == 3
+
+    saved = db_session.query(models.Assignment).all()
+    titles = {a.title for a in saved}
+    assert {"حل تمرین صفحه ۴۵", "کوییز فصل ۳", "پروژه صفحه وب"}.issubset(titles)
+
+
+
 
 
 

@@ -361,6 +361,86 @@ def get_chat_history(
         return []
 
 
+def save_group_message(
+    db: Session,
+    chat_id: int,
+    sender_id: Optional[int],
+    sender_name: str,
+    sender_username: Optional[str],
+    content: str,
+    max_keep: int = 150,
+) -> None:
+    """Persist a group chat message in a rolling buffer for AI chat summarization."""
+    clean_content = (content or "").strip()
+    if not clean_content:
+        return
+    try:
+        row = models.TelegramGroupMessage(
+            chat_id=chat_id,
+            sender_id=sender_id,
+            sender_name=(sender_name or "کاربر")[:120],
+            sender_username=(sender_username or None),
+            content=clean_content[:2000],
+            created_at=datetime.utcnow(),
+        )
+        db.add(row)
+        db.commit()
+
+        count = (
+            db.query(models.TelegramGroupMessage)
+            .filter(models.TelegramGroupMessage.chat_id == chat_id)
+            .count()
+        )
+        if count > max_keep:
+            excess = count - max_keep
+            old_rows = (
+                db.query(models.TelegramGroupMessage)
+                .filter(models.TelegramGroupMessage.chat_id == chat_id)
+                .order_by(models.TelegramGroupMessage.id.asc())
+                .limit(excess)
+                .all()
+            )
+            for r in old_rows:
+                db.delete(r)
+            db.commit()
+    except Exception as exc:
+        logger.warning("Failed to save group message: %s", exc)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+
+def get_recent_group_messages(
+    db: Session,
+    chat_id: int,
+    limit: int = 100,
+) -> List[Dict[str, str]]:
+    """Retrieve the latest `limit` group messages in chronological order."""
+    try:
+        rows = (
+            db.query(models.TelegramGroupMessage)
+            .filter(models.TelegramGroupMessage.chat_id == chat_id)
+            .order_by(models.TelegramGroupMessage.id.desc())
+            .limit(limit)
+            .all()
+        )
+        rows.reverse()
+        result: List[Dict[str, str]] = []
+        for r in rows:
+            t_iran = (r.created_at + timedelta(hours=3.5)).strftime("%H:%M") if r.created_at else ""
+            result.append({
+                "sender": r.sender_name,
+                "username": r.sender_username or "",
+                "time": t_iran,
+                "content": r.content,
+            })
+        return result
+    except Exception as exc:
+        logger.warning("Failed to get recent group messages: %s", exc)
+        return []
+
+
 def is_recent_conversation(
     db: Session,
     chat_id: int,
